@@ -157,6 +157,68 @@ export async function fillHangUpTime({
  * @param {Function} [fetchConfig] Fetch implementation for the official CDN.
  * @returns {Promise<object>} Validated task definitions and point-reward thresholds.
  */
+// 官方配置 CDN：主线路 + 备用线路（与官方客户端 game-defines 的 CDNS 保持一致）
+const OFFICIAL_CDN_HOSTS = [
+  "https://xxz-xyzw-res.hortorgames.com",
+  "https://xxz-xyzw-alires.hortorgames.com",
+];
+
+const isValidVersion = (value) =>
+  typeof value === "string" && /^[\w-]+$/.test(value);
+
+/**
+ * Read the official daily-task config with CDN failover and a version fallback.
+ * The game server can report a bundle version that has already been purged from
+ * the CDN (404); in that case fall back to the latest version from version.json.
+ * @param {Function} fetchConfig Fetch implementation for the official CDN.
+ * @param {string} version Version reported by the game server.
+ * @returns {Promise<object>} A successful Response, or an object with ok=false.
+ */
+async function fetchOfficialTaskConfig(fetchConfig, version) {
+  const requestConfig = (host, ver) =>
+    fetchConfig(`${host}/data/${ver}/config.json`, {
+      signal: AbortSignal.timeout(30000),
+    });
+  let firstError;
+
+  // 1) 服务器返回的版本号：主 CDN → 备用 CDN
+  for (const host of OFFICIAL_CDN_HOSTS) {
+    try {
+      const res = await requestConfig(host, version);
+      if (res.ok) return res;
+    } catch (err) {
+      firstError ??= err;
+    }
+  }
+
+  // 2) 版本号可能已被 CDN 清理，取官方最新版兜底
+  try {
+    const verRes = await fetchConfig(
+      `${OFFICIAL_CDN_HOSTS[0]}/data/version.json`,
+      { signal: AbortSignal.timeout(15000) },
+    );
+    if (verRes.ok) {
+      const latest = (await verRes.json())?.version;
+      if (isValidVersion(latest) && latest !== version) {
+        for (const host of OFFICIAL_CDN_HOSTS) {
+          try {
+            const res = await requestConfig(host, latest);
+            if (res.ok) return res;
+          } catch (err) {
+            firstError ??= err;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    firstError ??= err;
+  }
+
+  // 保留首个网络错误，便于上层诊断；否则返回失败响应由调用方抛出统一错误
+  if (firstError) throw firstError;
+  return { ok: false };
+}
+
 export async function loadDailyTaskConfig(
   tokenStore,
   tokenId,
@@ -169,16 +231,13 @@ export async function loadDailyTaskConfig(
     15000,
   );
   const version = response?.dataBundleVer;
-  if (typeof version !== "string" || !/^[\w-]+$/.test(version))
+  if (!isValidVersion(version))
     throw new Error("服务器未提供有效的任务配置版本");
   if (!configsByVersion.has(version)) {
     const loading = (async () => {
-      const response = await fetchConfig(
-        `https://xxz-xyzw-res.hortorgames.com/data/${version}/config.json`,
-        { signal: AbortSignal.timeout(30000) },
-      );
-      if (!response.ok) throw new Error("官方任务配置读取失败");
-      const config = await response.json();
+      const configResponse = await fetchOfficialTaskConfig(fetchConfig, version);
+      if (!configResponse.ok) throw new Error("官方任务配置读取失败");
+      const config = await configResponse.json();
       return validateDailyTaskConfig(config);
     })();
     configsByVersion.set(version, loading);
